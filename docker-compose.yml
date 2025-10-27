@@ -1,0 +1,59 @@
+version: '3.8'
+
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:15-alpine
+    container_name: fitspine-postgres
+    environment:
+      POSTGRES_DB: fitspine_db
+      POSTGRES_USER: fitspine_user
+      POSTGRES_PASSWORD: fitspine_password
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+    networks:
+      - fitspine-network
+
+  # Go API Server
+  api:
+    build: .
+    container_name: fitspine-api
+    environment:
+      APP_PORT: 8080
+      APP_ENV: dev
+      DB_DSN: postgres://fitspine_user:fitspine_password@postgres:5432/fitspine_db?sslmode=disable
+      JWT_SECRET: your-super-secret-jwt-key-here-change-this-in-production
+    ports:
+      - "8080:8080"
+    depends_on:
+      - postgres
+    networks:
+      - fitspine-network
+    volumes:
+      - .:/app
+    working_dir: /app
+    command: go run cmd/server/main.go
+
+  # pgAdmin (Database Management)
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: fitspine-pgadmin
+    environment:
+      PGADMIN_DEFAULT_EMAIL: admin@fitspine.com
+      PGADMIN_DEFAULT_PASSWORD: admin123
+    ports:
+      - "5050:80"
+    depends_on:
+      - postgres
+    networks:
+      - fitspine-network
+
+volumes:
+  postgres_data:
+
+networks:
+  fitspine-network:
+    driver: bridge
