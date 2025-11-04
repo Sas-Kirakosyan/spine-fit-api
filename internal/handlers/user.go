@@ -54,64 +54,157 @@ func (h *UserHandler) GetProfile(c *fiber.Ctx) error {
 	return c.JSON(user)
 }
 
+// Helper function to convert interface{} slice to []string
+func makeStringSlice(i interface{}) []string {
+	if i == nil {
+		return nil
+	}
+	interfaceSlice, ok := i.([]interface{})
+	if !ok {
+		return nil
+	}
+	result := make([]string, len(interfaceSlice))
+	for i, v := range interfaceSlice {
+		result[i], _ = v.(string)
+	}
+	return result
+}
+
 func (h *UserHandler) UpdateProfile(c *fiber.Ctx) error {
 	userID := c.Locals("user_id").(uint)
 
-	var req UpdateProfileRequest
-	if err := c.BodyParser(&req); err != nil {
+	// Use a map to allow for direct JSON parsing of all fields including nested ones
+	var updateData map[string]interface{}
+	if err := c.BodyParser(&updateData); err != nil {
 		return c.Status(400).JSON(fiber.Map{
 			"error": "Invalid request body",
 		})
 	}
 
+	// Load existing user with relationships
 	var user models.User
-	if err := database.DB.First(&user, userID).Error; err != nil {
+	if err := database.DB.Preload("BackAssessments").Preload("WorkoutPlans").First(&user, userID).Error; err != nil {
 		return c.Status(404).JSON(fiber.Map{
 			"error": "User not found",
 		})
 	}
 
-	// Update fields if provided
-	if req.FirstName != "" {
-		user.FirstName = req.FirstName
-	}
-	if req.LastName != "" {
-		user.LastName = req.LastName
-	}
-	if req.DateOfBirth != nil {
-		// parsing date string is intentionally left to the caller; keep as-is
-	}
-	if req.Gender != nil {
-		user.Gender = req.Gender
-	}
-	if req.Height != nil {
-		user.Height = req.Height
-	}
-	if req.CurrentWeight != nil {
-		user.CurrentWeight = req.CurrentWeight
-	}
-	if req.GoalWeight != nil {
-		user.GoalWeight = req.GoalWeight
-	}
-	if req.BodyFatPercent != nil {
-		user.BodyFatPercent = req.BodyFatPercent
-	}
-	if req.TrainingExperience != "" {
-		user.TrainingExperience = req.TrainingExperience
-	}
-	if req.TrainingFrequency != nil {
-		user.TrainingFrequency = *req.TrainingFrequency
+	// Extract relationship data before updating main fields
+	backAssessmentsData := updateData["back_assessments"]
+	workoutPlansData := updateData["workout_plans"]
+
+	// Remove fields we don't want to update directly
+	delete(updateData, "id")
+	delete(updateData, "password")
+	delete(updateData, "email")
+	delete(updateData, "created_at")
+	delete(updateData, "updated_at")
+	delete(updateData, "deleted_at")
+	delete(updateData, "back_assessments")
+	delete(updateData, "workout_plans")
+
+	// Start a transaction for updating user and relationships
+	err := database.DB.Transaction(func(tx *gorm.DB) error {
+		// Update the main user fields first
+		if err := tx.Model(&user).Updates(updateData).Error; err != nil {
+			return err
+		}
+
+		// Handle back assessments if provided
+		if backAssessmentsData != nil {
+			if backAssessments, ok := backAssessmentsData.([]interface{}); ok {
+				// First, remove existing assessments
+				if err := tx.Where("user_id = ?", userID).Delete(&models.BackAssessment{}).Error; err != nil {
+					return err
+				}
+
+				// Then create new ones
+				for _, assessment := range backAssessments {
+					if assessmentMap, ok := assessment.(map[string]interface{}); ok {
+						bpType := assessmentMap["back_pain_type"].(string)
+						pLevel := int16(assessmentMap["pain_level"].(float64))
+						pPoint := assessmentMap["pain_point"].(string)
+						canSquat := assessmentMap["can_squat_pain_free"].(bool)
+						isActive := assessmentMap["is_active"].(bool)
+
+						if err := tx.Create(&models.BackAssessment{
+							UserID:           userID,
+							BackPainType:     &bpType,
+							PainLevel:        &pLevel,
+							PainPoint:        &pPoint,
+							Triggers:         pq.StringArray(makeStringSlice(assessmentMap["triggers"])),
+							CanSquatPainFree: &canSquat,
+							IsActive:         isActive,
+						}).Error; err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
+
+		// Handle workout plans if provided
+		if workoutPlansData != nil {
+			if workoutPlans, ok := workoutPlansData.([]interface{}); ok {
+				// First, remove existing plans
+				if err := tx.Where("user_id = ?", userID).Delete(&models.WorkoutPlan{}).Error; err != nil {
+					return err
+				}
+
+				// Then create new ones
+				for _, plan := range workoutPlans {
+					if planMap, ok := plan.(map[string]interface{}); ok {
+						name := planMap["name"].(string)
+						description := ""
+						if desc, ok := planMap["description"].(string); ok {
+							description = desc
+						}
+						difficulty := "beginner"
+						if diff, ok := planMap["difficulty"].(string); ok {
+							difficulty = diff
+						}
+						duration := 0
+						if dur, ok := planMap["duration"].(float64); ok {
+							duration = int(dur)
+						}
+						isActive := true
+						if active, ok := planMap["is_active"].(bool); ok {
+							isActive = active
+						}
+
+						if err := tx.Create(&models.WorkoutPlan{
+							UserID:      userID,
+							Name:        name,
+							Description: description,
+							Duration:    duration,
+							Difficulty:  difficulty,
+							IsActive:    isActive,
+						}).Error; err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
+
+		return nil
+	})
+
+	if err != nil {
+		return c.Status(500).JSON(fiber.Map{
+			"error": "Failed to update profile: " + err.Error(),
+		})
 	}
 
-	if err := database.DB.Save(&user).Error; err != nil {
+	// Reload the user with all relationships to return updated data
+	if err := database.DB.Preload("BackAssessments").Preload("WorkoutPlans").First(&user, userID).Error; err != nil {
 		return c.Status(500).JSON(fiber.Map{
-			"error": "Failed to update profile",
+			"error": "Failed to reload user data",
 		})
 	}
 
 	// Remove password from response
 	user.Password = ""
-
 	return c.JSON(user)
 }
 
